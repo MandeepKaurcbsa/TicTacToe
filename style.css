@@ -1,0 +1,165 @@
+* {
+  margin: 10;
+  padding: 0;
+  color: gold;
+}
+
+body {
+  background-color: rgb(17, 17, 63);
+  text-align: center;
+}
+
+.container {
+  height: 70vh;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.game {
+  height: 55vmin;
+  width: 60vmin;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 1.5vmin;
+}
+
+.box {
+  height: 18vmin;
+  width: 18vmin;
+  border-radius: 1rem;
+  border: 5px solid aqua;
+  box-shadow: 0 0 1rem rgba(0, 0, 0, 0.3);
+  font-size: 8vmin;
+  color: black;
+  background-color:  rgb(255, 0, 123);
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.box:hover{
+  background-color: aqua;
+}
+
+#reset-btn {
+  padding: 1rem;
+  font-size: 1.5rem;
+  background-color: black;
+  color: #fff;
+  border-radius: 1rem;
+  border: none;
+  border: 3px solid white;
+}
+
+#reset-btn:hover{
+  background-color: rgb(12, 12, 176);
+}
+
+#new-btn {
+  padding: 1rem;
+  font-size: 1.5rem;
+  background-color: #191913;
+  color: #fff;
+  border-radius: 1rem;
+  border: 3px solid white;
+}
+
+#new-btn:hover{
+  background-color: rgb(12, 12, 176);
+}
+
+#msg {
+  color: gold;
+  font-size: 10vmin;
+}
+
+.msg-container {
+  height: 100vmin;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-direction: column;
+  gap: 4rem;
+}
+
+.hide {
+  display: none;
+}
+/* #reset-btn:hover .stars{
+  display: block;
+  filter: drop-shadow( 0 0 10px skyblue);
+} */
+/* 
+#resert-btn{
+  position: relative;
+  background-color: white;
+  font-size: 22;
+  font-weight: 500;
+  padding:  15px 35px;
+  color:white;
+  border-radius: 4px;
+  letter-spacing: 2.5px;
+  text-transform: uppercase;
+  transition: 0.3s;
+}
+
+#resert-btn::before{
+  content: "";
+  position: absolute;
+  inset: 2px;
+  background-color: #191913;
+}
+
+#resert-btn span{
+  position: relative;
+  z-index: 1;
+  
+}
+
+#resert-btn i{
+  position: absolute;
+  display: block;
+  inset: 0;
+}
+
+#resert-btn i::before{
+  content: "";
+  position : absolute;
+  top: 0;
+  left: 80%;
+  width: 15px;
+  height: 4px;
+  background-color: black;
+  transform: translateX(-50%) skewX(325deg);
+  transition: 0.5s;
+}
+
+#resert-btn i::after{
+  content: "";
+  position : absolute;
+  bottom: 0;
+  right: 80%;
+  width: 15px;
+  height: 4px;
+  background-color: black;
+  transform: translateX(-50%) skewX(325deg);
+  transition: 0.5s;
+}
+
+#resert-btn:hover i::before{
+  width: 20px;
+  left: 20%;
+}
+
+#resert-btn:hover i::after{
+  width: 20px;
+  right: 20%;
+}
+
+#resert-btn:nth-child(1):hover{
+  background-color: magenta;
+  box-shadow: 0 0 35px magenta;
+} */
+
