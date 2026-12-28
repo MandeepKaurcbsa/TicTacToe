@@ -1,0 +1,24 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import {
+  getFirestore,
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  onSnapshot,
+  runTransaction,
+} from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+
+// Replace these values with your Web App config from Firebase Console
+const firebaseConfig = {
+  apiKey: 'AIzaSyC9BDb6WaYVdaULL5ycQSJxePoRouuN8n8',
+  authDomain: 'tictactoe-online-mandeep.firebaseapp.com',
+  projectId: 'tictactoe-online-mandeep',
+  storageBucket: 'tictactoe-online-mandeep.firebasestorage.app',
+  messagingSenderId: '355785602409',
+  appId: '1:355785602409:web:b16da3ca0e92df26c639f8',
+};
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app);
+export { doc, getDoc, setDoc, updateDoc, onSnapshot, runTransaction };
