@@ -9,7 +9,6 @@ import {
   runTransaction,
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
-// Replace these values with your Web App config from Firebase Console
 const firebaseConfig = {
   apiKey: 'AIzaSyC9BDb6WaYVdaULL5ycQSJxePoRouuN8n8',
   authDomain: 'tictactoe-online-mandeep.firebaseapp.com',
@@ -19,6 +18,16 @@ const firebaseConfig = {
   appId: '1:355785602409:web:b16da3ca0e92df26c639f8',
 };
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
-export { doc, getDoc, setDoc, updateDoc, onSnapshot, runTransaction };
+export const isFirebaseConfigured =
+  Boolean(firebaseConfig.apiKey) &&
+  Boolean(firebaseConfig.projectId) &&
+  !firebaseConfig.apiKey.includes('YOUR_') &&
+  !firebaseConfig.projectId.includes('YOUR_');
+
+let db = null;
+if (isFirebaseConfigured) {
+  const app = initializeApp(firebaseConfig);
+  db = getFirestore(app);
+}
+
+export { db, doc, getDoc, setDoc, updateDoc, onSnapshot, runTransaction };

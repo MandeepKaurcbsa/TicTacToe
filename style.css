@@ -105,6 +105,16 @@ button, input { font: inherit; color: inherit; }
 }
 .hero p { margin: 0 auto; max-width: 420px; color: var(--muted); font-size: 16px; line-height: 1.5; }
 
+.warning-box {
+  border-radius: 16px; padding: 14px 16px;
+  background: var(--error-container); border: 1px solid rgba(255, 137, 125, 0.45);
+  color: var(--text); font-size: 14px; line-height: 1.5;
+}
+.warning-box code {
+  font-family: var(--font-mono); font-size: 12px;
+  background: rgba(0, 0, 0, 0.25); padding: 2px 6px; border-radius: 6px;
+}
+
 .card {
   background: var(--surface-low); border: 1px solid var(--border);
   border-radius: 24px; padding: 28px;
@@ -169,7 +179,7 @@ button, input { font: inherit; color: inherit; }
   font-weight: 600; font-size: 13px; cursor: pointer; white-space: nowrap;
 }
 .text-btn:hover { color: var(--secondary); }
-.error-text { margin: 0; color: var(--error); font-size: 14px; text-align: center; }
+.error-text { margin: 0; color: var(--error); font-size: 14px; text-align: center; line-height: 1.4; }
 
 .share-box {
   border-radius: 18px; background: var(--surface-lowest); border: 1px solid var(--border);
@@ -182,6 +192,8 @@ button, input { font: inherit; color: inherit; }
   background: var(--surface-low); border-radius: 12px; padding: 10px 12px; font-size: 13px;
 }
 .share-box.compact .share-row { background: var(--surface-lowest); }
+.share-link { color: var(--text); text-decoration: none; flex: 1; min-width: 0; }
+.share-link:hover { color: var(--secondary); text-decoration: underline; }
 
 .invite-banner {
   border-radius: 16px; padding: 14px; border: 1px solid var(--border);

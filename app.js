@@ -1,5 +1,6 @@
 import {
   db,
+  isFirebaseConfigured,
   doc,
   getDoc,
   setDoc,
@@ -9,6 +10,7 @@ import {
 } from './firebase.js';
 
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const WRITE_TIMEOUT_MS = 8000;
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const WIN_LINES = [
   [0, 1, 2], [3, 4, 5], [6, 7, 8],
@@ -32,6 +34,10 @@ let currentRoom = null;
 let unsubscribe = null;
 let muted = localStorage.getItem('gridly_muted') === '1';
 let lookupTimer = null;
+
+if (window.location.protocol === 'file:') {
+  $('protocol-warning').hidden = false;
+}
 
 // --- Helpers ---
 function cleanName(raw, fallback) {
@@ -67,6 +73,34 @@ function shareUrl(code) {
   return `${window.location.origin}${window.location.pathname}?room=${code}`;
 }
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out. Check your internet and Firestore setup.`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function explainFirebaseError(err) {
+  if (!isFirebaseConfigured || !db) {
+    return 'Paste your real firebaseConfig into firebase.js before creating or joining rooms.';
+  }
+  const code = err?.code || '';
+  if (code === 'permission-denied') {
+    return 'Firestore blocked this request (permission-denied). Publish the Gridly Firestore rules in Firebase Console.';
+  }
+  if (code === 'not-found') {
+    return 'Firestore database not found. Create it under Build → Firestore Database in Firebase Console.';
+  }
+  if (code === 'unavailable' || code === 'failed-precondition') {
+    return 'Cannot reach Firestore right now. Check your internet connection and database region.';
+  }
+  if (code === 'invalid-argument') {
+    return 'Invalid room data sent to Firestore.';
+  }
+  return err?.message || 'Unexpected Firebase error. Open the browser console for details.';
+}
+
 function checkOutcome(board) {
   for (const [a, b, c] of WIN_LINES) {
     if (board[a] && board[a] === board[b] && board[a] === board[c]) {
@@ -84,6 +118,7 @@ function beep(freq, dur = 0.12, type = 'triangle', delay = 0) {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return;
   const ctx = beep.ctx || (beep.ctx = new Ctx());
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
   const now = ctx.currentTime + delay;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
@@ -104,6 +139,25 @@ function copyText(text, btnEl, defaultText) {
   setTimeout(() => { btnEl.textContent = defaultText; }, 1600);
 }
 
+function setShareLinkEl(el, url) {
+  el.href = url;
+  el.textContent = url.replace(/^https?:\/\//, '');
+}
+
+function showMatchError(message) {
+  const el = $('match-error');
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function isRoomExpired(room) {
+  if (!room?.expiresAt) return false;
+  const ms = typeof room.expiresAt.toMillis === 'function'
+    ? room.expiresAt.toMillis()
+    : new Date(room.expiresAt).getTime();
+  return Number.isFinite(ms) && ms < Date.now();
+}
+
 // --- Tabs & Mark Picker ---
 function switchTab(tab) {
   const isHost = tab === 'host';
@@ -115,7 +169,25 @@ function switchTab(tab) {
   $('panel-join').hidden = isHost;
 }
 
+function resetPendingHostRoom() {
+  if (unsubscribe && !inMatch) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  if (!inMatch) {
+    activeCode = null;
+    myMark = null;
+    myToken = null;
+    currentRoom = null;
+    $('share-box').hidden = true;
+    $('create-btn').textContent = 'Generate shareable link';
+  }
+}
+
 function setMarkChoice(mark) {
+  if (selectedMark !== mark) {
+    resetPendingHostRoom();
+  }
   selectedMark = mark;
   $('pick-x').className = `mark-card ${mark === 'X' ? 'selected-x' : ''}`;
   $('pick-o').className = `mark-card ${mark === 'O' ? 'selected-o' : ''}`;
@@ -129,6 +201,7 @@ function setMarkChoice(mark) {
 // --- Views ---
 function showLobby() {
   inMatch = false;
+  showMatchError('');
   $('lobby-view').hidden = false;
   $('match-view').hidden = true;
   $('lobby-pill').hidden = false;
@@ -137,24 +210,32 @@ function showLobby() {
 }
 
 function showMatch() {
+  if (!activeCode) return;
   inMatch = true;
+  showMatchError('');
   $('lobby-view').hidden = true;
   $('match-view').hidden = false;
   $('lobby-pill').hidden = true;
   $('match-controls').hidden = false;
   $('back-btn').hidden = false;
   $('header-room-code').textContent = activeCode;
-  $('match-share-url').textContent = shareUrl(activeCode).replace(/^https?:\/\//, '');
+  setShareLinkEl($('match-share-url'), shareUrl(activeCode));
   $('match-opponent-mark').textContent = `Opponent gets ${myMark === 'X' ? 'O' : 'X'}`;
 }
 
 function leaveRoom() {
-  if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
   activeCode = null;
   myMark = null;
   myToken = null;
   currentRoom = null;
   $('share-box').hidden = true;
+  $('create-btn').textContent = 'Generate shareable link';
+  $('create-error').hidden = true;
+  $('join-error').hidden = true;
   history.replaceState({}, '', window.location.pathname);
   showLobby();
   switchTab('host');
@@ -166,48 +247,84 @@ function subscribeRoom(code) {
   let prevMoves = -1;
   let prevStatus = null;
 
-  unsubscribe = onSnapshot(doc(db, 'rooms', code), (snap) => {
-    if (!snap.exists()) return;
-    const room = snap.data();
-    const movesNow = room.board.filter(Boolean).length;
+  unsubscribe = onSnapshot(
+    doc(db, 'rooms', code),
+    (snap) => {
+      if (!snap.exists()) {
+        if (inMatch) {
+          showMatchError('This room was deleted or expired.');
+        }
+        return;
+      }
 
-    // Auto-enter match when Player 2 joins
-    if (!inMatch && room.players?.X && room.players?.O) {
-      beep(520, 0.14, 'sine', 0);
-      beep(680, 0.18, 'sine', 0.08);
-      history.replaceState({}, '', `?room=${code}`);
-      showMatch();
-    }
+      const room = snap.data();
+      const movesNow = room.board.filter(Boolean).length;
 
-    // Play audio feedback on updates
-    if (prevStatus !== null) {
-      if (room.status === 'finished' && prevStatus !== 'finished') {
-        if (room.outcome === 'draw') beep(360, 0.18, 'triangle');
-        else beep(room.outcome === myMark ? 660 : 320, 0.25, 'sine');
-      } else if (movesNow > prevMoves && room.status === 'playing') {
-        beep(room.turn === myMark ? 400 : 540, 0.1, 'triangle');
+      if (!inMatch && room.players?.X && room.players?.O) {
+        $('waiting-status').textContent = 'Player 2 connected!';
+        beep(520, 0.14, 'sine', 0);
+        beep(680, 0.18, 'sine', 0.08);
+        history.replaceState({}, '', `?room=${code}`);
+        showMatch();
+      }
+
+      if (prevStatus !== null) {
+        if (room.status === 'finished' && prevStatus !== 'finished') {
+          if (room.outcome === 'draw') beep(360, 0.18, 'triangle');
+          else beep(room.outcome === myMark ? 660 : 320, 0.25, 'sine');
+        } else if (movesNow > prevMoves && room.status === 'playing') {
+          beep(room.turn === myMark ? 400 : 540, 0.1, 'triangle');
+        }
+      }
+
+      prevMoves = movesNow;
+      prevStatus = room.status;
+      currentRoom = room;
+      if (inMatch) {
+        renderRoom(room);
+      }
+    },
+    (err) => {
+      console.error('Firestore listener error:', err);
+      const msg = explainFirebaseError(err);
+      if (inMatch) {
+        showMatchError(msg);
+      } else {
+        $('create-error').textContent = msg;
+        $('create-error').hidden = false;
       }
     }
-
-    prevMoves = movesNow;
-    prevStatus = room.status;
-    currentRoom = room;
-    renderRoom(room);
-  });
+  );
 }
 
 // --- Create Room ---
-async function createRoom() {
+async function createRoom(e) {
+  if (e) e.preventDefault();
+  $('create-error').hidden = true;
+
+  if (!isFirebaseConfigured || !db) {
+    $('create-error').textContent = explainFirebaseError(null);
+    $('create-error').hidden = false;
+    return;
+  }
+
   const name = cleanName($('host-name').value, 'Maya');
   localStorage.setItem('gridly_name', name);
-  $('create-error').hidden = true;
-  $('create-btn').disabled = true;
+
+  const btn = $('create-btn');
+  btn.disabled = true;
+  btn.textContent = 'Creating live room...';
+
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
 
   try {
-    const code = generateRoomCode();
+    let code = generateRoomCode();
     const token = generateToken();
     const now = Date.now();
-    const player = { name, mark: selectedMark, isHost: true, wins: 0, token };
+    const hostPlayer = { name, mark: selectedMark, isHost: true, wins: 0, token };
 
     const roomData = {
       code,
@@ -220,8 +337,8 @@ async function createRoom() {
       outcome: null,
       winningLine: null,
       players: {
-        X: selectedMark === 'X' ? player : null,
-        O: selectedMark === 'O' ? player : null,
+        X: selectedMark === 'X' ? hostPlayer : null,
+        O: selectedMark === 'O' ? hostPlayer : null,
       },
       rematchVotes: [],
       history: [],
@@ -229,25 +346,29 @@ async function createRoom() {
       expiresAt: new Date(now + ROOM_TTL_MS),
     };
 
-    await setDoc(doc(db, 'rooms', code), roomData);
+    const ref = doc(db, 'rooms', code);
+    await withTimeout(setDoc(ref, roomData), WRITE_TIMEOUT_MS, 'Creating room');
 
     activeCode = code;
     myMark = selectedMark;
     myToken = token;
+    currentRoom = roomData;
     sessionStorage.setItem(`gridly_token_${code}`, token);
 
-    $('share-url').textContent = shareUrl(code).replace(/^https?:\/\//, '');
+    const url = shareUrl(code);
+    setShareLinkEl($('share-url'), url);
     $('waiting-status').textContent = 'Waiting for player 2';
     $('share-box').hidden = false;
-    $('create-btn').textContent = 'Generate new link';
+    btn.textContent = 'Generate new link';
 
     subscribeRoom(code);
   } catch (err) {
-    $('create-error').textContent = 'Could not create room. Check your Firebase config and rules.';
+    console.error('Create room failed:', err);
+    $('create-error').textContent = explainFirebaseError(err);
     $('create-error').hidden = false;
-    console.error(err);
+    btn.textContent = 'Generate shareable link';
   } finally {
-    $('create-btn').disabled = false;
+    btn.disabled = false;
   }
 }
 
@@ -264,12 +385,21 @@ async function lookupRoom(raw) {
     title.textContent = 'Enter a room code to join';
     sub.textContent = 'You are automatically assigned the remaining icon';
     badge.textContent = 'O';
+    badge.className = 'invite-badge mark-o';
     badge.hidden = false;
     return;
   }
 
+  if (!isFirebaseConfigured || !db) {
+    banner.className = 'invite-banner is-error';
+    title.textContent = 'Firebase not configured';
+    sub.textContent = 'Paste your firebaseConfig in firebase.js first.';
+    badge.hidden = true;
+    return;
+  }
+
   try {
-    const snap = await getDoc(doc(db, 'rooms', code));
+    const snap = await withTimeout(getDoc(doc(db, 'rooms', code)), WRITE_TIMEOUT_MS, 'Checking room');
     if (!snap.exists()) {
       banner.className = 'invite-banner is-error';
       title.textContent = 'Room not found';
@@ -279,8 +409,7 @@ async function lookupRoom(raw) {
     }
 
     const room = snap.data();
-    const expired = room.expiresAt && room.expiresAt.toMillis && room.expiresAt.toMillis() < Date.now();
-    if (expired) {
+    if (isRoomExpired(room)) {
       banner.className = 'invite-banner is-error';
       title.textContent = 'Invite link expired';
       sub.textContent = 'Links expire after 6 hours. Create a new room to play.';
@@ -305,7 +434,11 @@ async function lookupRoom(raw) {
     badge.className = `invite-badge ${available === 'X' ? 'mark-x' : 'mark-o'}`;
     badge.hidden = false;
   } catch (err) {
-    console.error(err);
+    console.error('Lookup failed:', err);
+    banner.className = 'invite-banner is-error';
+    title.textContent = 'Could not check room';
+    sub.textContent = explainFirebaseError(err);
+    badge.hidden = true;
   }
 }
 
@@ -313,6 +446,12 @@ async function lookupRoom(raw) {
 async function joinRoom(e) {
   e.preventDefault();
   $('join-error').hidden = true;
+
+  if (!isFirebaseConfigured || !db) {
+    $('join-error').textContent = explainFirebaseError(null);
+    $('join-error').hidden = false;
+    return;
+  }
 
   const code = parseRoomCode($('join-input').value);
   if (!code) {
@@ -323,40 +462,42 @@ async function joinRoom(e) {
 
   const name = cleanName($('guest-name').value, 'Liam');
   localStorage.setItem('gridly_name', name);
-  $('join-btn').disabled = true;
+  const btn = $('join-btn');
+  btn.disabled = true;
+  btn.textContent = 'Joining match...';
 
   try {
     const savedToken = sessionStorage.getItem(`gridly_token_${code}`);
     const ref = doc(db, 'rooms', code);
 
-    const result = await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      if (!snap.exists()) throw new Error('Room not found or expired.');
-      const room = snap.data();
+    const result = await withTimeout(
+      runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('Room not found or expired.');
+        const room = snap.data();
 
-      if (room.players.X?.token === savedToken) return { mark: 'X', token: savedToken };
-      if (room.players.O?.token === savedToken) return { mark: 'O', token: savedToken };
+        if (room.players.X?.token === savedToken) return { mark: 'X', token: savedToken };
+        if (room.players.O?.token === savedToken) return { mark: 'O', token: savedToken };
+        if (isRoomExpired(room)) throw new Error('This invite link has expired.');
 
-      const expired = room.expiresAt && room.expiresAt.toMillis && room.expiresAt.toMillis() < Date.now();
-      if (expired) throw new Error('This invite link has expired.');
+        const available = !room.players.X ? 'X' : !room.players.O ? 'O' : null;
+        if (!available) throw new Error('This match already has two players.');
 
-      const available = !room.players.X ? 'X' : !room.players.O ? 'O' : null;
-      if (!available) throw new Error('This match already has two players.');
-
-      const token = generateToken();
-      const updatedPlayers = {
-        ...room.players,
-        [available]: { name, mark: available, isHost: false, wins: 0, token },
-      };
-
-      tx.update(ref, {
-        players: updatedPlayers,
-        status: 'playing',
-        turn: room.startingMark || 'X',
-        expiresAt: new Date(Date.now() + ROOM_TTL_MS),
-      });
-      return { mark: available, token };
-    });
+        const token = generateToken();
+        tx.update(ref, {
+          players: {
+            ...room.players,
+            [available]: { name, mark: available, isHost: false, wins: 0, token },
+          },
+          status: 'playing',
+          turn: room.startingMark || 'X',
+          expiresAt: new Date(Date.now() + ROOM_TTL_MS),
+        });
+        return { mark: available, token };
+      }),
+      WRITE_TIMEOUT_MS,
+      'Joining room'
+    );
 
     activeCode = code;
     myMark = result.mark;
@@ -366,115 +507,131 @@ async function joinRoom(e) {
     showMatch();
     subscribeRoom(code);
   } catch (err) {
-    $('join-error').textContent = err.message || 'Could not join that room.';
+    console.error('Join failed:', err);
+    $('join-error').textContent = explainFirebaseError(err);
     $('join-error').hidden = false;
   } finally {
-    $('join-btn').disabled = false;
+    btn.disabled = false;
+    btn.textContent = 'Join live match';
   }
 }
 
 // --- Gameplay ---
 async function makeMove(index) {
-  if (!activeCode || !myMark || !myToken) return;
+  if (!activeCode || !myMark || !myToken || !db) return;
+  showMatchError('');
   const ref = doc(db, 'rooms', activeCode);
 
-  await runTransaction(db, async (tx) => {
-    const snap = await tx.get(ref);
-    if (!snap.exists()) return;
-    const room = snap.data();
-    const seat = room.players[myMark];
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const room = snap.data();
+      const seat = room.players[myMark];
 
-    if (room.status !== 'playing' || !seat || seat.token !== myToken) return;
-    if (room.turn !== myMark || room.board[index] !== null) return;
+      if (room.status !== 'playing' || !seat || seat.token !== myToken) return;
+      if (room.turn !== myMark || room.board[index] !== null) return;
 
-    const board = [...room.board];
-    board[index] = myMark;
-    const { outcome, winningLine } = checkOutcome(board);
+      const board = [...room.board];
+      board[index] = myMark;
+      const { outcome, winningLine } = checkOutcome(board);
 
-    const updates = {
-      board,
-      expiresAt: new Date(Date.now() + ROOM_TTL_MS),
-    };
+      const updates = {
+        board,
+        expiresAt: new Date(Date.now() + ROOM_TTL_MS),
+      };
 
-    if (outcome) {
-      updates.status = 'finished';
-      updates.outcome = outcome;
-      updates.winningLine = winningLine;
-      updates.rematchVotes = [];
+      if (outcome) {
+        updates.status = 'finished';
+        updates.outcome = outcome;
+        updates.winningLine = winningLine;
+        updates.rematchVotes = [];
 
-      const players = { ...room.players };
-      if (outcome === 'draw') {
-        updates.draws = (room.draws || 0) + 1;
+        const players = { ...room.players };
+        if (outcome === 'draw') {
+          updates.draws = (room.draws || 0) + 1;
+        } else {
+          players[outcome] = { ...players[outcome], wins: (players[outcome].wins || 0) + 1 };
+          updates.players = players;
+        }
+
+        const winnerName = outcome === 'draw' ? null : (players[outcome]?.name || `Player ${outcome}`);
+        updates.history = [
+          { round: room.round, outcome, winnerName, moves: board.filter(Boolean).length },
+          ...(room.history || []),
+        ].slice(0, 8);
       } else {
-        players[outcome] = { ...players[outcome], wins: (players[outcome].wins || 0) + 1 };
-        updates.players = players;
+        updates.turn = room.turn === 'X' ? 'O' : 'X';
       }
 
-      const winnerName = outcome === 'draw' ? null : (players[outcome]?.name || `Player ${outcome}`);
-      updates.history = [
-        { round: room.round, outcome, winnerName, moves: board.filter(Boolean).length },
-        ...(room.history || []),
-      ].slice(0, 8);
-    } else {
-      updates.turn = room.turn === 'X' ? 'O' : 'X';
-    }
-
-    tx.update(ref, updates);
-  });
+      tx.update(ref, updates);
+    });
+  } catch (err) {
+    console.error('Move failed:', err);
+    showMatchError(explainFirebaseError(err));
+  }
 }
 
 async function toggleRematch() {
-  if (!activeCode || !myMark || !myToken) return;
+  if (!activeCode || !myMark || !myToken || !db) return;
   const ref = doc(db, 'rooms', activeCode);
 
-  await runTransaction(db, async (tx) => {
-    const snap = await tx.get(ref);
-    if (!snap.exists()) return;
-    const room = snap.data();
-    if (room.status !== 'finished') return;
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      const room = snap.data();
+      if (room.status !== 'finished') return;
 
-    const votes = new Set(room.rematchVotes || []);
-    if (votes.has(myMark)) votes.delete(myMark);
-    else votes.add(myMark);
+      const votes = new Set(room.rematchVotes || []);
+      if (votes.has(myMark)) votes.delete(myMark);
+      else votes.add(myMark);
 
-    if (votes.has('X') && votes.has('O')) {
-      const nextStarter = room.startingMark === 'X' ? 'O' : 'X';
-      tx.update(ref, {
-        status: 'playing',
-        board: Array(9).fill(null),
-        startingMark: nextStarter,
-        turn: nextStarter,
-        outcome: null,
-        winningLine: null,
-        rematchVotes: [],
-        round: (room.round || 1) + 1,
-        expiresAt: new Date(Date.now() + ROOM_TTL_MS),
-      });
-    } else {
-      tx.update(ref, { rematchVotes: Array.from(votes) });
-    }
-  });
+      if (votes.has('X') && votes.has('O')) {
+        const nextStarter = room.startingMark === 'X' ? 'O' : 'X';
+        tx.update(ref, {
+          status: 'playing',
+          board: Array(9).fill(null),
+          startingMark: nextStarter,
+          turn: nextStarter,
+          outcome: null,
+          winningLine: null,
+          rematchVotes: [],
+          round: (room.round || 1) + 1,
+          expiresAt: new Date(Date.now() + ROOM_TTL_MS),
+        });
+      } else {
+        tx.update(ref, { rematchVotes: Array.from(votes) });
+      }
+    });
+  } catch (err) {
+    showMatchError(explainFirebaseError(err));
+  }
 }
 
 async function resetScores() {
-  if (!activeCode || !currentRoom) return;
-  const players = {
-    X: currentRoom.players.X ? { ...currentRoom.players.X, wins: 0 } : null,
-    O: currentRoom.players.O ? { ...currentRoom.players.O, wins: 0 } : null,
-  };
-  await updateDoc(doc(db, 'rooms', activeCode), {
-    players,
-    draws: 0,
-    history: [],
-    round: 1,
-    startingMark: 'X',
-    turn: 'X',
-    board: Array(9).fill(null),
-    outcome: null,
-    winningLine: null,
-    rematchVotes: [],
-    status: players.X && players.O ? 'playing' : 'waiting',
-  });
+  if (!activeCode || !currentRoom || !db) return;
+  try {
+    const players = {
+      X: currentRoom.players.X ? { ...currentRoom.players.X, wins: 0 } : null,
+      O: currentRoom.players.O ? { ...currentRoom.players.O, wins: 0 } : null,
+    };
+    await updateDoc(doc(db, 'rooms', activeCode), {
+      players,
+      draws: 0,
+      history: [],
+      round: 1,
+      startingMark: 'X',
+      turn: 'X',
+      board: Array(9).fill(null),
+      outcome: null,
+      winningLine: null,
+      rematchVotes: [],
+      status: players.X && players.O ? 'playing' : 'waiting',
+    });
+  } catch (err) {
+    showMatchError(explainFirebaseError(err));
+  }
 }
 
 // --- Render ---
@@ -499,7 +656,6 @@ function renderRoom(room) {
   $('draw-label').textContent = `${room.draws} ${room.draws === 1 ? 'draw' : 'draws'}`;
   $('match-invite').hidden = !isWaiting;
 
-  // Headline (always shows "<PlayerName> has won!" when won)
   const h = $('status-headline');
   const sub = $('status-sub');
   if (isWaiting) {
@@ -525,7 +681,6 @@ function renderRoom(room) {
       : `Waiting for ${activeName} to move.`;
   }
 
-  // Board
   const boardEl = $('board');
   const winSet = new Set(room.winningLine || []);
   boardEl.innerHTML = '';
@@ -547,7 +702,6 @@ function renderRoom(room) {
     boardEl.appendChild(btn);
   });
 
-  // Winning strike line
   const svg = $('win-line-svg');
   if (room.winningLine && room.winningLine.length === 3) {
     const [x1, y1] = CENTERS[room.winningLine[0]];
@@ -563,7 +717,6 @@ function renderRoom(room) {
     svg.hidden = true;
   }
 
-  // Result Card & Rematch
   $('result-card').hidden = !isFinished;
   if (isFinished) {
     const votes = room.rematchVotes || [];
@@ -579,7 +732,6 @@ function renderRoom(room) {
     $('rematch-btn').textContent = iVoted ? 'Cancel rematch' : otherVoted ? 'Accept rematch' : 'Play again';
   }
 
-  // History
   const hist = room.history || [];
   $('history-section').hidden = hist.length === 0;
   const list = $('history-list');
@@ -606,9 +758,12 @@ $('tab-host').addEventListener('click', () => switchTab('host'));
 $('tab-join').addEventListener('click', () => switchTab('join'));
 $('pick-x').addEventListener('click', () => setMarkChoice('X'));
 $('pick-o').addEventListener('click', () => setMarkChoice('O'));
-$('create-btn').addEventListener('click', createRoom);
+$('panel-host').addEventListener('submit', createRoom);
 $('panel-join').addEventListener('submit', joinRoom);
-$('open-room-btn').addEventListener('click', showMatch);
+$('open-room-btn').addEventListener('click', () => {
+  showMatch();
+  if (currentRoom) renderRoom(currentRoom);
+});
 $('back-btn').addEventListener('click', leaveRoom);
 $('brand-home').addEventListener('click', () => { if (inMatch) leaveRoom(); });
 $('new-room-btn').addEventListener('click', leaveRoom);
@@ -631,31 +786,36 @@ $('join-input').addEventListener('input', (e) => {
   lookupTimer = setTimeout(() => lookupRoom(e.target.value), 200);
 });
 
-// Check URL for ?room=k7m-92x
 const savedName = localStorage.getItem('gridly_name');
 if (savedName) $('host-name').value = savedName;
 
 const urlRoom = parseRoomCode(new URLSearchParams(window.location.search).get('room'));
 if (urlRoom) {
   const savedToken = sessionStorage.getItem(`gridly_token_${urlRoom}`);
-  if (savedToken) {
-    getDoc(doc(db, 'rooms', urlRoom)).then((snap) => {
-      if (snap.exists()) {
-        const r = snap.data();
-        const seat = r.players.X?.token === savedToken ? 'X' : r.players.O?.token === savedToken ? 'O' : null;
-        if (seat) {
-          activeCode = urlRoom;
-          myMark = seat;
-          myToken = savedToken;
-          showMatch();
-          subscribeRoom(urlRoom);
-          return;
+  if (savedToken && isFirebaseConfigured && db) {
+    getDoc(doc(db, 'rooms', urlRoom))
+      .then((snap) => {
+        if (snap.exists()) {
+          const r = snap.data();
+          const seat = r.players.X?.token === savedToken ? 'X' : r.players.O?.token === savedToken ? 'O' : null;
+          if (seat) {
+            activeCode = urlRoom;
+            myMark = seat;
+            myToken = savedToken;
+            showMatch();
+            subscribeRoom(urlRoom);
+            return;
+          }
         }
-      }
-      switchTab('join');
-      $('join-input').value = urlRoom;
-      lookupRoom(urlRoom);
-    });
+        switchTab('join');
+        $('join-input').value = urlRoom;
+        lookupRoom(urlRoom);
+      })
+      .catch(() => {
+        switchTab('join');
+        $('join-input').value = urlRoom;
+        lookupRoom(urlRoom);
+      });
   } else {
     switchTab('join');
     $('join-input').value = urlRoom;
